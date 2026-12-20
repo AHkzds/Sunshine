@@ -213,8 +213,11 @@ namespace adaptive_bitrate {
       if (last_increase > last_decrease && now - last_increase < FAILED_PROBE_WINDOW) {
         probe_delay = std::min(PROBE_DELAY_MAX, probe_delay * 2);
       }
+      if (limit == 0 || now - last_decrease > FAILED_PROBE_WINDOW) {
+        // Cuts that follow each other belong to one bad moment: only the first tells where the limit was.
+        limit = current;
+      }
       last_decrease = now;
-      limit = current;
       return apply(current * (100 - percent) / 100, reason);
     }
 
