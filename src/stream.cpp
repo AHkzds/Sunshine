@@ -22,6 +22,7 @@
 #include "compat/moonlight.h"
 
 // local includes
+#include "adaptive_bitrate.h"
 #include "config.h"
 #include "display_device.h"
 #include "globals.h"
@@ -531,6 +532,8 @@ namespace stream {
 
       safe::mail_raw_t::event_t<bool> idr_events;  ///< Event requesting an instantaneous decoder refresh frame.
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;  ///< Event carrying the reference-frame range to invalidate.
+      safe::mail_raw_t::event_t<int> bitrate_events;  ///< Event carrying a new adaptive bitrate target in kbps.
+      adaptive_bitrate::controller_t abr;  ///< Adaptive bitrate controller state.
 
       std::unique_ptr<platf::deinit_t> qos;  ///< Lifetime guard for video-socket QoS configuration.
     } video;  ///< Video worker thread state for the active stream.
@@ -673,6 +676,30 @@ namespace stream {
     };
   }
 
+  /**
+   * @brief Hand a bitrate decided by the adaptive controller to the encoder.
+   * @param session Stream session.
+   * @param change Decision of the controller, if any.
+   */
+  void abr_apply(session_t *session, const std::optional<adaptive_bitrate::change_t> &change) {
+    if (!change) {
+      return;
+    }
+    BOOST_LOG(info) << "Adaptive bitrate: "sv << change->from_kbps << " -> "sv << change->to_kbps << " kbps ("sv << change->reason
+                    << ", rtt "sv << (session->control.peer ? session->control.peer->roundTripTime : 0) << " ms)"sv;
+    session->video.bitrate_events->raise(change->to_kbps);
+  }
+
+  /**
+   * @brief Record a frame the client could not receive intact.
+   * @param session Stream session.
+   * @param lost_packets Number of video packets lost for that frame, when known.
+   * @param dropped `true` when FEC could not repair the frame.
+   */
+  void abr_note_loss(session_t *session, int lost_packets, bool dropped) {
+    abr_apply(session, session->video.abr.note_loss(lost_packets, dropped, std::chrono::steady_clock::now()));
+  }
+
   session_t *control_server_t::get_session(const net::peer_t peer, uint32_t connect_data) {
     {
       // Fast path - look up existing session by peer
@@ -802,6 +829,10 @@ namespace stream {
               std::max<enet_uint32>(ENET_PEER_TIMEOUT_MINIMUM, ping_timeout),
               std::max<enet_uint32>(ENET_PEER_TIMEOUT_MAXIMUM, ping_timeout)
             );
+            if (session->video.abr.enabled()) {
+              // ENet measures the round trip time with its pings (every 500 ms by default): too slow to notice queueing.
+              enet_peer_ping_interval(event.peer, 100);
+            }
           }
           break;
         case ENET_EVENT_TYPE_DISCONNECT:
@@ -1210,6 +1241,9 @@ namespace stream {
    */
   void controlBroadcastThread(control_server_t *server) {
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
+      // Sent every ~100 ms by the client: a convenient clock for the controller.
+      const auto *peer = session->control.peer;
+      abr_apply(session, session->video.abr.tick(peer ? static_cast<int>(peer->roundTripTime) : 0, std::chrono::steady_clock::now()));
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
     });
 
@@ -1237,10 +1271,35 @@ namespace stream {
         << "---end stats---";
     });
 
+    // Per-frame FEC status (Sunshine protocol extension sent by moonlight-common-c for every frame that needed
+    // FEC recovery or was dropped). Fields are big-endian; parsed by offset so struct packing cannot matter.
+    server->map(SS_FRAME_FEC_PTYPE, [](session_t *session, const std::string_view &payload) {
+      constexpr std::size_t fec_status_size = 21;
+      if (payload.size() < fec_status_size) {
+        BOOST_LOG(debug) << "type [SS_FRAME_FEC_PTYPE] with unexpected size "sv << payload.size();
+        return;
+      }
+      auto u16 = [&payload](std::size_t offset) {
+        return (std::uint16_t) (((std::uint8_t) payload[offset] << 8) | (std::uint8_t) payload[offset + 1]);
+      };
+      int total_data = u16(10);
+      int total_parity = u16(12);
+      int received_data = u16(14);
+      int received_parity = u16(16);
+      int lost = std::max(0, total_data + total_parity - received_data - received_parity);
+      bool dropped = received_data + received_parity < total_data;
+      BOOST_LOG(verbose)
+        << "type [SS_FRAME_FEC_PTYPE] frame ["sv << ((std::uint32_t(u16(0)) << 16) | u16(2)) << "] lost ["sv << lost
+        << "] data ["sv << received_data << '/' << total_data << "] parity ["sv << received_parity << '/' << total_parity
+        << (dropped ? "] dropped"sv : "] repaired"sv);
+      abr_note_loss(session, lost, dropped);
+    });
+
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
 
       session->video.idr_events->raise(true);
+      abr_note_loss(session, 0, false);  // the client lost a frame and could not recover it
     });
 
     server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES], [&](session_t *session, const std::string_view &payload) {
@@ -1254,6 +1313,7 @@ namespace stream {
         << "lastFrame [" << lastFrame << ']';
 
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
+      abr_note_loss(session, 0, false);  // the client lost frames and asks to invalidate them
     });
 
     server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {
@@ -2481,6 +2541,27 @@ namespace stream {
 
       session->video.idr_events = mail->event<bool>(mail::idr);
       session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+      session->video.bitrate_events = mail->event<int>(mail::bitrate);
+      {
+        auto requested_kbps = config.monitor.bitrate;
+        if (config::video.max_bitrate > 0) {
+          requested_kbps = std::min(requested_kbps, config::video.max_bitrate);
+        }
+        session->video.abr = {
+          {
+            .enabled = config::video.adaptive_bitrate,
+            .min_percent = config::video.adaptive_bitrate_min_percent,
+            .decrease_percent = config::video.adaptive_bitrate_decrease_percent,
+            .increase_delay = std::chrono::milliseconds {config::video.adaptive_bitrate_increase_delay},
+          },
+          requested_kbps,
+          config.monitor.framerate,
+          std::chrono::steady_clock::now()
+        };
+        if (session->video.abr.enabled()) {
+          BOOST_LOG(info) << "Adaptive bitrate enabled: "sv << requested_kbps << " kbps requested, floor "sv << session->video.abr.floor_kbps() << " kbps"sv;
+        }
+      }
       session->video.lowseq = 0;
       session->video.ping_payload = launch_session.av_ping_payload;
       if (config.encryptionFlagsEnabled & SS_ENC_VIDEO) {

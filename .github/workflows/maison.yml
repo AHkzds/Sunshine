@@ -1,0 +1,21 @@
+---
+# Compile Sunshine + debit adaptatif avec la recette Windows officielle du projet. Resultat : artefact build-Windows-AMD64.
+name: Maison
+permissions: {}
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - debit-adaptatif
+
+jobs:
+  build:
+    name: Windows
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-windows.yml
+    with:
+      publish_release: 'false'
+      release_commit: ${{ github.sha }}
+      release_version: v2026.1216.54335
